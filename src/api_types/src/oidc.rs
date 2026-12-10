@@ -38,6 +38,8 @@ pub enum GrantType {
     DeviceCode,
     #[serde(rename = "urn:ietf:params:oauth:grant-type:token-exchange")]
     TokenExchange,
+    #[serde(rename = "urn:ietf:params:oauth:grant-type:jwt-bearer")]
+    JwtBearer,
 }
 
 impl GrantType {
@@ -51,6 +53,7 @@ impl GrantType {
             Self::RefreshToken => "refresh_token",
             Self::DeviceCode => "urn:ietf:params:oauth:grant-type:device_code",
             Self::TokenExchange => "urn:ietf:params:oauth:grant-type:token-exchange",
+            Self::JwtBearer => "urn:ietf:params:oauth:grant-type:jwt-bearer",
         }
     }
 
@@ -75,6 +78,7 @@ impl FromStr for GrantType {
             "refresh_token" => Self::RefreshToken,
             "urn:ietf:params:oauth:grant-type:device_code" => Self::DeviceCode,
             "urn:ietf:params:oauth:grant-type:token-exchange" => Self::TokenExchange,
+            "urn:ietf:params:oauth:grant-type:jwt-bearer" => Self::JwtBearer,
             _ => {
                 return Err(ErrorResponse::new(
                     ErrorResponseType::BadRequest,
@@ -522,6 +526,10 @@ pub struct TokenRequest {
     /// Validation: `[a-zA-Z0-9-_/:\s*]{0,512}`
     #[validate(regex(path = "*RE_SCOPE_SPACE", code = "[a-zA-Z0-9-_/:\\s*]{0,512}"))]
     pub scope: Option<String>,
+    /// RFC 7523 `jwt-bearer`: the signed assertion from a trusted issuer that names the user
+    /// the requested token should represent. Not validated by a regex here, because it is a
+    /// JWT whose integrity is checked by signature, not by shape.
+    pub assertion: Option<String>,
 }
 
 impl TokenRequest {

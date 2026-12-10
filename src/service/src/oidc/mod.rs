@@ -1,5 +1,6 @@
 use crate::oidc::grant_types::authorization_code::grant_type_authorization_code;
 use crate::oidc::grant_types::client_credentials::grant_type_credentials;
+use crate::oidc::grant_types::jwt_bearer::grant_type_jwt_bearer;
 use crate::oidc::grant_types::password::grant_type_password;
 use crate::oidc::grant_types::refresh_token::grant_type_refresh;
 use crate::oidc::grant_types::token_exchange::grant_type_token_exchange;
@@ -38,6 +39,7 @@ pub async fn get_token_set(
         }
         GrantType::RefreshToken => grant_type_refresh(req, req_data).await,
         GrantType::TokenExchange => grant_type_token_exchange(req, req_data).await,
+        GrantType::JwtBearer => grant_type_jwt_bearer(req, req_data).await,
         // the device code grant is intercepted earlier, before the request even gets here
         GrantType::DeviceCode => Err(ErrorResponse::new(
             ErrorResponseType::BadRequest,

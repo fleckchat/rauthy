@@ -2571,9 +2571,9 @@ fn extract_external_origin<'a>(
 
 /// Strips grant types Rauthy does not support from an ephemeral (CIMD) client document. Used
 /// when `ephemeral_clients.ignore_unknown_auth_flows` is enabled so an operator can accept a
-/// document that advertises an unsupported grant (e.g. claude.ai's
-/// `urn:ietf:params:oauth:grant-type:jwt-bearer`) without enabling anything unsupported - the
-/// effective flows still come from `ephemeral_clients.allowed_flows` (#1644).
+/// document that advertises an unsupported grant (e.g. a `saml2-bearer` assertion grant)
+/// without enabling anything unsupported - the effective flows still come from
+/// `ephemeral_clients.allowed_flows` (#1644).
 pub(crate) fn retain_supported_grant_types(grant_types: &mut Vec<String>) {
     grant_types.retain(|g| GrantType::from_str(g).is_ok());
 }
@@ -2859,13 +2859,14 @@ VALUES ('j_c1', 'u1', 2), ('j_legacy', 'u1', 2), ('j_c2', 'u1', 2),
 
     #[test]
     fn retain_supported_grant_types_strips_unknown() {
-        // #1644: an ephemeral/CIMD document advertising an unsupported grant (claude.ai's
-        // jwt-bearer) is sanitized down to the grants Rauthy supports; would fail if the strip
-        // were dropped or matched the wrong set.
+        // #1644: an ephemeral/CIMD document advertising an unsupported grant is sanitized down
+        // to the grants Rauthy supports; would fail if the strip were dropped or matched the
+        // wrong set. `jwt-bearer` is supported since the RFC 7523 grant landed, so an actually
+        // unsupported URN is used here.
         let mut advertised = vec![
             "authorization_code".to_string(),
             "refresh_token".to_string(),
-            "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string(),
+            "urn:ietf:params:oauth:grant-type:saml2-bearer".to_string(),
         ];
         retain_supported_grant_types(&mut advertised);
         assert_eq!(
@@ -2881,9 +2882,18 @@ VALUES ('j_c1', 'u1', 2), ('j_legacy', 'u1', 2), ('j_c2', 'u1', 2),
         retain_supported_grant_types(&mut supported);
         assert_eq!(supported, vec!["authorization_code".to_string()]);
 
-        let mut only_unknown = vec!["urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()];
+        let mut only_unknown = vec!["urn:ietf:params:oauth:grant-type:saml2-bearer".to_string()];
         retain_supported_grant_types(&mut only_unknown);
         assert!(only_unknown.is_empty());
+
+        // `jwt-bearer` is supported since the RFC 7523 grant landed, so it survives the strip
+        // like any other implemented grant.
+        let mut jwt_bearer = vec!["urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()];
+        retain_supported_grant_types(&mut jwt_bearer);
+        assert_eq!(
+            jwt_bearer,
+            vec!["urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
     api_keys, atproto, auth_providers, backup, blacklist, clients, email, events, fed_cm, generic,
-    groups, kv, oidc, pam, roles, scopes, sessions, themes, tos, users,
+    groups, jwt_bearer_issuers, kv, oidc, pam, roles, scopes, sessions, themes, tos, users,
 };
 use rauthy_api_types::api_keys::*;
 use rauthy_api_types::auth_providers::*;
@@ -13,6 +13,7 @@ use rauthy_api_types::fed_cm::*;
 use rauthy_api_types::forward_auth::*;
 use rauthy_api_types::generic::*;
 use rauthy_api_types::groups::*;
+use rauthy_api_types::jwt_bearer_issuers::*;
 use rauthy_api_types::kv::*;
 use rauthy_api_types::oidc::*;
 use rauthy_api_types::pam::*;
@@ -201,6 +202,9 @@ use utoipa::{OpenApi, openapi};
         roles::put_role,
         roles::delete_role,
 
+        jwt_bearer_issuers::get_jwt_bearer_issuers,
+        jwt_bearer_issuers::post_jwt_bearer_issuer,
+        jwt_bearer_issuers::delete_jwt_bearer_issuer,
         scopes::get_scopes,
         scopes::post_scope,
         scopes::put_scope,
@@ -384,8 +388,11 @@ use utoipa::{OpenApi, openapi};
             ProviderLoginRequest,
             ProviderLookupRequest,
             ProviderCallbackRequest,
+            JwtBearerIssuerRequest,
+            JwtBearerIssuerResponse,
             RequestResetRequest,
             ScopeRequest,
+            SubjectModeRequest,
             SessionState,
             TokenRequest,
             TokenRevocationRequest,

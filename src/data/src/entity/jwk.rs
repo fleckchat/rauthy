@@ -535,13 +535,21 @@ impl JWKSPublicKey {
     }
 
     /// Tries to fetch a JWKS from a remote location, parses the whole content and caches it by
-    /// `kid`. If the given `kid` exists in the remote JWKS, it will be returned.
+    /// `jwks_uri` + `kid`. If the given `kid` exists in the remote JWKS, it will be returned.
     /// This function implements a way of caching that makes a DoS impossible, because it will
     /// cache fetch / deserialization errors as well without making endless requests to invalid
     /// URLs. A JWK will be cached for 1 hour.
+    ///
+    /// The cache index contains the `jwks_uri` and not only the `kid`, because a `kid` is only
+    /// unique inside one JWKS. Two remote parties very easily pick the same value - `key-1` or
+    /// `sig` are common - and caching by `kid` alone would then serve one party's key for the
+    /// other party's token.
     pub async fn fetch_remote(jwks_uri: &str, kid: String) -> Result<Self, ErrorResponse> {
+        // `jwks_uri` is a URL and `kid` may be anything, so the URL goes first: with the
+        // variable-length part at the end, no two different pairs can produce the same index.
+        let idx = format!("{jwks_uri}\u{0}{kid}");
         if let Some(res) = DB::hql()
-            .get::<_, _, Result<Self, ErrorResponse>>(Cache::JwksRemote, kid.clone())
+            .get::<_, _, Result<Self, ErrorResponse>>(Cache::JwksRemote, idx.clone())
             .await?
         {
             return res;
@@ -599,7 +607,7 @@ impl JWKSPublicKey {
         };
 
         DB::hql()
-            .put(Cache::JwksRemote, kid, &res, Some(3600))
+            .put(Cache::JwksRemote, idx, &res, Some(3600))
             .await?;
 
         res

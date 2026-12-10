@@ -22,8 +22,8 @@ use rauthy_handlers::openapi::ApiDoc;
 use rauthy_handlers::swagger_ui::{OPENAPI_CONFIG, OPENAPI_JSON};
 use rauthy_handlers::{
     api_keys, atproto, auth_providers, backup, blacklist, clients, cors_preflight, dev_only, email,
-    events, fed_cm, generic, groups, html, kv, oidc, pam, roles, scopes, sessions, swagger_ui,
-    themes, tos, users,
+    events, fed_cm, generic, groups, html, jwt_bearer_issuers, kv, oidc, pam, roles, scopes,
+    sessions, swagger_ui, themes, tos, users,
 };
 use rauthy_middlewares::csrf_protection::CsrfProtectionMiddleware;
 use rauthy_middlewares::ip_blacklist::RauthyIpBlacklistMiddleware;
@@ -792,6 +792,9 @@ fn api_services() -> actix_web::Scope {
                 .service(roles::post_role)
                 .service(roles::put_role)
                 .service(roles::delete_role)
+                .service(jwt_bearer_issuers::get_jwt_bearer_issuers)
+                .service(jwt_bearer_issuers::post_jwt_bearer_issuer)
+                .service(jwt_bearer_issuers::delete_jwt_bearer_issuer)
                 .service(scopes::get_scopes)
                 .service(scopes::post_scope)
                 .service(scopes::put_scope)

@@ -133,7 +133,7 @@ pub fn validate_vec_grant_type(value: &[String]) -> Result<(), ValidationError> 
     for v in value {
         if GrantType::from_str(v).is_err() {
             return Err(ValidationError::new(
-                "^(authorization_code|client_credentials|urn:ietf:params:oauth:grant-type:device_code|urn:ietf:params:oauth:grant-type:token-exchange|password|refresh_token)$",
+                "^(authorization_code|client_credentials|urn:ietf:params:oauth:grant-type:device_code|urn:ietf:params:oauth:grant-type:jwt-bearer|urn:ietf:params:oauth:grant-type:token-exchange|password|refresh_token)$",
             ));
         }
     }
@@ -193,10 +193,9 @@ mod tests {
 
     #[test]
     fn grant_type_validator_rejects_unknown_by_default() {
-        // A spec-valid client (e.g. claude.ai) may advertise grant types Rauthy does not
-        // implement. The ephemeral path rejects them by default and only accepts such a
-        // document once they are stripped upstream, gated by
-        // `ephemeral_clients.ignore_unknown_auth_flows`.
+        // A spec-valid client may advertise grant types Rauthy does not implement. The
+        // ephemeral path rejects them by default and only accepts such a document once they
+        // are stripped upstream, gated by `ephemeral_clients.ignore_unknown_auth_flows`.
         //
         // The admin / DCR / bootstrap side no longer needs a validator at all: those fields
         // are `Vec<GrantType>`, so `serde` rejects an unknown grant type at deserialization.
@@ -205,7 +204,7 @@ mod tests {
         let with_unknown = [
             "authorization_code",
             "refresh_token",
-            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "urn:ietf:params:oauth:grant-type:saml2-bearer",
         ]
         .map(String::from);
         assert!(validate_vec_grant_type(&with_unknown).is_err());
@@ -216,6 +215,7 @@ mod tests {
             "refresh_token",
             "urn:ietf:params:oauth:grant-type:device_code",
             "urn:ietf:params:oauth:grant-type:token-exchange",
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
         ]
         .map(String::from);
         assert!(validate_vec_grant_type(&all_known).is_ok());

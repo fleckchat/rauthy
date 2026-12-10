@@ -465,6 +465,12 @@ pub struct UserAttrValueEntity {
     pub value: Vec<u8>,
 }
 
+/// Projection for [`UserAttrValueEntity::find_user_ids_by_value`].
+#[derive(Debug, Serialize, Deserialize, FromRow, FromPgRow)]
+pub struct UserAttrValueUserId {
+    pub user_id: String,
+}
+
 impl UserAttrValueEntity {
     pub async fn clear_cache(cache_idx: String) -> Result<(), ErrorResponse> {
         DB::cache_delete_delayed([(Cache::User, Some(Cow::from(cache_idx)))]).await?;
@@ -534,6 +540,33 @@ impl UserAttrValueEntity {
         client.put(Cache::User, idx, &res, CACHE_TTL_USER).await?;
 
         Ok(res)
+    }
+
+    /// Finds the user ids whose attribute `key` holds exactly `value`.
+    ///
+    /// Values are stored serialized, so the comparison is done on the serialized form of the
+    /// needle rather than by deserializing every row. Returns every match: a caller that needs
+    /// a unique identity must treat more than one hit as ambiguous rather than picking one.
+    ///
+    /// # Errors
+    ///
+    /// On a database error, or when the needle cannot be serialized.
+    pub async fn find_user_ids_by_value(
+        key: &str,
+        value: &str,
+    ) -> Result<Vec<String>, ErrorResponse> {
+        let needle = serde_json::to_vec(&serde_json::Value::String(value.to_string()))?;
+
+        let sql = "SELECT user_id FROM user_attr_values WHERE key = $1 AND value = $2";
+        let rows: Vec<UserAttrValueUserId> = if is_hiqlite() {
+            DB::hql()
+                .query_as(sql, params!(key.to_string(), needle))
+                .await?
+        } else {
+            DB::pg_query(sql, &[&key, &needle], 1).await?
+        };
+
+        Ok(rows.into_iter().map(|r| r.user_id).collect())
     }
 
     /// Finds all existing values for the user and expands the result with default values from

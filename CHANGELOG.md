@@ -2,6 +2,56 @@
 
 ## UNRELEASED
 
+### Features
+
+#### JWT Bearer Grant (RFC 7523)
+
+Rauthy now implements the `urn:ietf:params:oauth:grant-type:jwt-bearer` authorization grant. A
+confidential client can present a JWT assertion, signed by an admin-configured trusted issuer,
+and receive a normal token set for the user that assertion names - without a redirect or any user
+interaction. This closes the gap for backend services that already hold a trusted, signed
+statement about a user, and for migrations where another system still owns the user identifiers.
+
+Because trusting an issuer means trusting it to assert *who a user is*, everything is an explicit
+allowlist and every default is the closed one:
+
+- The issuer must be configured with its exact `iss`, its JWKS (by URI or pinned by value), the
+  asymmetric algorithms it may sign with, the clients that may present its assertions and the
+  scopes those assertions may buy. Symmetric algorithms are refused at configuration time, as is
+  anything Rauthy's JWK layer cannot verify - the accepted set is `RS256` / `RS384` / `RS512`,
+  `EdDSA` / `Ed25519` and the `ML-DSA` family. There is no `ES256`, because Rauthy implements no
+  NIST-curve ECDSA.
+- `aud` must name this Rauthy, `exp` is required, `nbf` / `iat` are bounded with a configurable
+  leeway, and the assertion lifetime is capped per issuer.
+- `jti` is required by default and enforced single-use atomically, so two concurrent
+  presentations of the same assertion cannot both succeed - including across the nodes of a
+  Hiqlite cluster. Used `jti`s are dropped by a scheduler once the assertion they belong to has
+  expired.
+- The subject can be resolved as the Rauthy user id, via a custom user attribute (the migration
+  case), or via email. An ambiguous attribute match is refused instead of resolved.
+- Scopes are the intersection of the client's own and the issuer's allowance; an issuer can never
+  widen what a client may get.
+
+The grant is deny-by-default for clients as well: the URN has to be in a client's `flows_enabled`,
+and the client must be confidential and non-dynamic. The resulting token set is the regular one,
+so `openid` yields an `id_token`, custom attribute mappings including `claims_at_root` behave
+exactly as in the authorization code flow, and DPoP works as with the other grants.
+
+New admin endpoints: `GET`, `POST` `/auth/v1/jwt_bearer_issuers` and
+`DELETE /auth/v1/jwt_bearer_issuers/{id}`. The grant is advertised in
+`grant_types_supported` in the discovery document. See the new
+[JWT Bearer Grant](https://sebadob.github.io/rauthy/work/jwt_bearer.html) book page.
+
+### Bugfixes
+
+#### Remote JWKS cache was indexed by `kid` alone
+
+`JWKSPublicKey::fetch_remote()` cached a fetched remote key under its `kid` only. A `kid` is
+unique inside one JWKS and nowhere else, and common values like `key-1` or `sig` collide very
+easily, so a key fetched for one remote party could be served for a different one - affecting
+upstream auth provider backchannel logout tokens, and now also the new `jwt-bearer` issuers. The
+cache index is the `jwks_uri` plus the `kid` from now on.
+
 ### Changes
 
 #### ATProto

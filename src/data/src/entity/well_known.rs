@@ -26,7 +26,7 @@ pub struct WellKnown {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
     pub jwks_uri: String,
-    pub grant_types_supported: [&'static str; 6],
+    pub grant_types_supported: [&'static str; 7],
     pub response_types_supported: [&'static str; 1],
     pub subject_types_supported: [&'static str; 1],
     pub id_token_signing_alg_values_supported: Vec<&'static str>,
@@ -145,6 +145,7 @@ impl WellKnown {
                 GrantType::RefreshToken.as_str(),
                 GrantType::DeviceCode.as_str(),
                 GrantType::TokenExchange.as_str(),
+                GrantType::JwtBearer.as_str(),
             ],
             response_types_supported: ["code"],
             subject_types_supported: ["public"],

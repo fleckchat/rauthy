@@ -14,6 +14,7 @@ mod fido_mds;
 mod ip_geo_db;
 mod issued_tokens;
 mod jwks;
+mod jwt_bearer_replay;
 mod magic_links;
 mod passwords;
 mod scim_tasks;
@@ -41,6 +42,7 @@ pub fn spawn() {
     tokio::spawn(sessions::sessions_cleanup());
     tokio::spawn(jwks::jwks_auto_rotate());
     tokio::spawn(jwks::jwks_cleanup());
+    tokio::spawn(jwt_bearer_replay::cleanup_jwt_bearer_replay());
     tokio::spawn(passwords::password_expiry_checker());
     tokio::spawn(issued_tokens::cleanup_issued_tokens());
     tokio::spawn(users::user_expiry_checker());

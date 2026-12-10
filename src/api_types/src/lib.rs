@@ -16,6 +16,7 @@ pub mod fed_cm;
 pub mod forward_auth;
 pub mod generic;
 pub mod groups;
+pub mod jwt_bearer_issuers;
 pub mod kv;
 pub mod oidc;
 pub mod pam;
