@@ -91,6 +91,12 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            # Matches upstream's `just build` for this target: jemalloc is compiled for a 64 KiB
+            # page size so the binary also runs on kernels configured that way. Set per matrix
+            # leg rather than inline in the build step, because jemalloc's build script treats
+            # the variable as defined when it is present but empty, and then fails on an invalid
+            # `LG_PAGE` - so on amd64 it has to be absent entirely, not empty.
+            jemalloc_lg_page: "16"
     runs-on: ${{ matrix.runner }}
     # Deliberately *not* run inside `ghcr.io/sebadob/rauthy-builder`, which the checks workflow
     # uses: that image is published as a single-architecture amd64 manifest, so an arm64 runner
@@ -172,11 +178,16 @@ jobs:
 
       - name: Build the release binary
         env:
-          # Matches upstream's `just build` for the arm64 target. Harmless on amd64, where the
-          # page size is not configurable this way, but set only where it applies to keep the
-          # build identical to upstream's.
-          JEMALLOC_SYS_WITH_LG_PAGE: ${{ matrix.arch == 'arm64' && '16' || '' }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+          TARGET: ${{ matrix.target }}
+          # Carried under a neutral name and exported below only when non-empty: a step-level
+          # `env:` entry with an empty value is still *defined*, and jemalloc's build script
+          # then configures an invalid `--with-lg-page=` and fails. See the matrix comment.
+          LG_PAGE: ${{ matrix.jemalloc_lg_page }}
+        run: |
+          if [ -n "$LG_PAGE" ]; then
+            export JEMALLOC_SYS_WITH_LG_PAGE="$LG_PAGE"
+          fi
+          cargo build --release --locked --target "$TARGET"
 
       - name: Stage the binary under the name the Dockerfile expects
         # The Dockerfile copies `./out/rauthy_$TARGETARCH`, so the file name carries the Docker
