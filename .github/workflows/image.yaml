@@ -1,0 +1,270 @@
+name: Image
+
+# Builds the container image for this fork and pushes it to GHCR.
+#
+# Why this exists in the fork: upstream publishes its images from a maintainer machine via
+# `just build`, which cross-compiles both architectures inside the builder image. That recipe is
+# not usable here - release builds belong in CI, and the release profile (`lto = true`,
+# `codegen-units = 1`) needs several GB at the final link, which a laptop container VM does not
+# have. Each architecture is therefore built on a runner of its own native architecture: no
+# emulation, 16 GB of memory, and no `--platform` juggling.
+#
+# Upstream's release profile is deliberately untouched.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: "always"
+  IMAGE: ghcr.io/fleckchat/rauthy
+
+# Least privilege: the default token may only read the repository. The two jobs that need more
+# raise it for themselves.
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    name: UI
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    container:
+      # The UI toolchain (node, wasm-pack) is what this image is for, and the UI is
+      # architecture-independent, so the amd64-only builder image is fine here.
+      image: ghcr.io/sebadob/rauthy-builder:20261130
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Cache frontend dependencies
+        id: cache-npm
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: frontend/node_modules
+          key: npm-${{ hashFiles('frontend/package-lock.json', 'frontend/package.json') }}
+
+      - name: Install frontend dependencies
+        if: steps.cache-npm.outputs.cache-hit != 'true'
+        working-directory: ./frontend
+        run: npm install
+
+      - name: Build WASM and UI
+        # Built from source rather than unpacked from `assets/static_html/`: those archives are
+        # refreshed by hand at release time, so a frontend change that lands without a refresh
+        # would otherwise be silently missing from the image. `rust-embed` and `askama` read
+        # `static/v1/` and `templates/html/` at compile time, so this has to happen before any
+        # `cargo build`.
+        run: |
+          just build-wasm
+          just build-ui
+
+      - name: Upload the UI build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-build
+          path: |
+            templates/html
+            static/v1
+            frontend/src/wasm
+          if-no-files-found: error
+          retention-days: 7
+
+  binary:
+    name: "Binary: ${{ matrix.arch }}"
+    needs: ui
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # amd64 is the architecture of the deployment target and is therefore required.
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          # arm64 is built from a native arm64 runner as well, so the multi-arch manifest needs
+          # no cross-compilation and no QEMU.
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    # Deliberately *not* run inside `ghcr.io/sebadob/rauthy-builder`, which the checks workflow
+    # uses: that image is published as a single-architecture amd64 manifest, so an arm64 runner
+    # could only run it through emulation - which is the thing this split exists to avoid. The
+    # few packages the server build actually needs are installed directly instead. The UI
+    # toolchain is not among them, because the built frontend arrives as an artifact from the
+    # `ui` job.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install build dependencies
+        # The native-library subset of Dockerfile_builder: PAM and udev for the `rauthy-data`
+        # bindings, clang for the C dependencies (aws-lc-sys, zstd-sys, libsqlite3-sys).
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libpam0g-dev libudev-dev
+
+      - name: Install just
+        uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
+
+      - name: Set up the Rust toolchain
+        # The repository pins no toolchain file, so the stable toolchain preinstalled on the
+        # runner is used, with the target of this matrix leg added explicitly.
+        run: |
+          rustup target add ${{ matrix.target }}
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          key: release-${{ matrix.target }}
+          # The release profile is a separate artifact set from the debug one the checks cache.
+          shared-key: ""
+
+      - name: Download the UI build
+        # Produced by the `ui` job from the frontend sources of this very commit.
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ui-build
+
+      - name: Verify the UI landed where the build expects it
+        # `rust-embed` happily embeds an empty directory and `askama` would fail with a less
+        # obvious error, so the inputs are checked explicitly before the long build starts.
+        run: |
+          test -f templates/html/index.html
+          test -d static/v1
+          ls static/v1 | head
+
+      - name: Date stamp for the dataset cache
+        id: today
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the FIDO MDS dataset
+        id: cache-mds
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: assets/fido_mds/dataset.bin
+          key: fido-mds-${{ matrix.arch }}-${{ steps.today.outputs.date }}
+
+      - name: Prepare the FIDO MDS dataset
+        if: steps.cache-mds.outputs.cache-hit != 'true'
+        # `src/data/build.rs` fails a release build outright when this asset is missing, by
+        # design: a release binary silently shipping no passkey metadata is the failure it
+        # guards against. The tool that fetches it is part of this workspace and builds in the
+        # debug profile, which tolerates the absence.
+        #
+        # The dataset is a signed blob from the FIDO Alliance with a `nextUpdate` date, so it is
+        # cached by day: one download per architecture per day at most, and a fresh one as soon
+        # as the date rolls over.
+        run: just fido-mds-prep
+
+      - name: Verify the dataset is present and non-empty
+        # A zero-byte file would be treated as "not fetched" by the build script and fail the
+        # release build later, with the cause far from here.
+        run: test -s assets/fido_mds/dataset.bin
+
+      - name: Build the release binary
+        env:
+          # Matches upstream's `just build` for the arm64 target. Harmless on amd64, where the
+          # page size is not configurable this way, but set only where it applies to keep the
+          # build identical to upstream's.
+          JEMALLOC_SYS_WITH_LG_PAGE: ${{ matrix.arch == 'arm64' && '16' || '' }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Stage the binary under the name the Dockerfile expects
+        # The Dockerfile copies `./out/rauthy_$TARGETARCH`, so the file name carries the Docker
+        # architecture name rather than the Rust target triple.
+        run: |
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/rauthy" "out/rauthy_${{ matrix.arch }}"
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rauthy-${{ matrix.arch }}
+          path: out/rauthy_${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    name: Image
+    needs: binary
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # Required to push to GHCR with the repository's own GITHUB_TOKEN.
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Download the binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: out
+          # Flatten `rauthy-<arch>/rauthy_<arch>` down to `out/rauthy_<arch>`.
+          merge-multiple: true
+
+      - name: Prepare the build context
+        # `out/empty/` is copied into the image twice to create `./data` and `./tls` with the
+        # right ownership, exactly as upstream's `just build` does. The executable bit does not
+        # survive the artifact round-trip, so it is restored here.
+        run: |
+          mkdir -p out/empty
+          chmod +x out/rauthy_amd64 out/rauthy_arm64
+          ls -l out/
+
+      - name: Record the build timestamp
+        id: meta
+        # `CREATED` feeds `org.opencontainers.image.created`, which the Dockerfile declares.
+        run: echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          # Both binaries are already built, so this only assembles the two layers - the
+          # `--platform` list needs no emulation.
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:main
+          build-args: |
+            VERSION=${{ github.sha }}
+            CREATED=${{ steps.meta.outputs.created }}
+          annotations: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Report the digest
+        run: |
+          {
+            echo "### Image published"
+            echo
+            echo '```'
+            echo "${{ env.IMAGE }}:${{ github.sha }}@${{ steps.build.outputs.digest }}"
+            echo "${{ env.IMAGE }}:main@${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
