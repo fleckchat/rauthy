@@ -46,6 +46,7 @@ pub mod password;
 pub mod pictures;
 pub mod pow;
 pub mod principal;
+pub mod provider_binding;
 pub mod pwd_exp_mails;
 pub mod refresh_tokens;
 pub mod refresh_tokens_devices;

@@ -40,6 +40,7 @@ pub mod kv;
 pub mod oidc;
 pub mod openapi;
 pub mod pam;
+pub mod provider_binding;
 pub mod roles;
 pub mod scopes;
 pub mod sessions;

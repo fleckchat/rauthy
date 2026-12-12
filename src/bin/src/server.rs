@@ -547,6 +547,7 @@ fn api_services() -> actix_web::Scope {
                 .service(api_keys::get_api_key_test)
                 .service(api_keys::put_api_key_secret)
                 .service(atproto::get_atproto_client_metadata)
+                .service(rauthy_handlers::provider_binding::put_provider_binding)
                 .service(auth_providers::post_providers)
                 .service(auth_providers::get_providers_minimal)
                 .service(auth_providers::post_provider)

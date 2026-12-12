@@ -48,6 +48,7 @@ use utoipa::{OpenApi, openapi};
 
         atproto::get_atproto_client_metadata,
 
+        crate::provider_binding::put_provider_binding,
         auth_providers::post_providers,
         auth_providers::post_provider,
         auth_providers::post_provider_lookup,
