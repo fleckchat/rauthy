@@ -38,7 +38,7 @@ docker run -d --name "$name" --tmpfs /app/data:uid=10001,gid=10001 \
   -p 127.0.0.1::8080 \
   -e LOCAL_TEST=true -e HIQLITE=true -e LISTEN_ADDRESS=0.0.0.0 \
   -e LISTEN_SCHEME=http -e LISTEN_PORT_HTTP=8080 -e PUB_URL=localhost:8080 \
-  -e RP_ORIGIN=http://localhost:8080 -e HEALTH_CHECK_DELAY=0 \
+  -e RP_ORIGIN=http://localhost:8080 -e HEALTH_CHECK_DELAY=0s \
   "$image" serve >/dev/null
 port=$(docker port "$name" 8080/tcp | cut -d: -f2)
 for attempt in $(seq 1 120); do
