@@ -2115,4 +2115,107 @@ mod tests {
         let claims_bytes = AuthProviderIdClaims::self_as_bytes_from_token(raw).unwrap();
         assert!(AuthProviderIdClaims::try_from(claims_bytes.as_ref()).is_ok());
     }
+
+    mod federated_create_guards {
+        use super::super::*;
+        use crate::database::init_test_hiqlite;
+        use rauthy_common::utils::new_store_id;
+
+        /// A provider row plus the in-memory provider, `auto_onboarding` on, `auto_link` off.
+        async fn provider() -> AuthProvider {
+            let id = new_store_id();
+            DB::hql()
+                .execute(
+                    r"
+INSERT INTO auth_providers (id, enabled, name, typ, issuer, authorization_endpoint,
+token_endpoint, userinfo_endpoint, client_id, scope, use_pkce)
+VALUES ($1, 1, $1, 'custom', $1, 'a', 't', 'u', 'c', 'openid', 1)",
+                    params!(id.clone()),
+                )
+                .await
+                .unwrap();
+            AuthProvider {
+                id: id.clone(),
+                name: id.clone(),
+                enabled: true,
+                typ: AuthProviderType::Custom,
+                issuer: id,
+                authorization_endpoint: "a".into(),
+                token_endpoint: "t".into(),
+                userinfo_endpoint: "u".into(),
+                jwks_endpoint: None,
+                client_id: "c".into(),
+                secret: None,
+                scope: "openid".into(),
+                admin_claim_path: None,
+                admin_claim_value: None,
+                mfa_claim_path: None,
+                mfa_claim_value: None,
+                claim_mappings: None,
+                use_pkce: true,
+                client_secret_basic: false,
+                client_secret_post: false,
+                auto_onboarding: true,
+                auto_link: false,
+                hide_login: true,
+            }
+        }
+
+        async fn local_user(email: &str) -> User {
+            User::insert(User {
+                email: email.to_string(),
+                given_name: "Local".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }
+
+        fn claims<'a>(sub: &str, email: &'a str) -> AuthProviderIdClaims<'a> {
+            AuthProviderIdClaims {
+                sub: Some(Value::String(sub.to_string())),
+                email: Some(Cow::Borrowed(email)),
+                email_verified: Some(true),
+                given_name: Some(Cow::Borrowed("Fed")),
+                ..Default::default()
+            }
+        }
+
+        async fn fleck_id_count(user_id: &str) -> usize {
+            DB::hql()
+                .query_raw(
+                    "SELECT 1 FROM user_attr_values WHERE user_id = $1 AND key = 'fleck_user_id'",
+                    params!(user_id),
+                )
+                .await
+                .unwrap()
+                .len()
+        }
+
+        /// A new subject whose email belongs to an unlinked local account stays `Forbidden` and
+        /// creates nothing. `create_federated` is never reached: it would read the global config,
+        /// which this test process never initializes.
+        #[tokio::test]
+        async fn email_collision_is_still_forbidden() {
+            init_test_hiqlite();
+            let provider = provider().await;
+            let email = format!("{}@collide.invalid", new_store_id().to_lowercase());
+            let local = local_user(&email).await;
+
+            let err = claims("sub-collide", &email)
+                .validate_update_user(&provider, &None)
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.error, ErrorResponseType::Forbidden);
+            assert!(
+                User::find_by_federation(&provider.id, "sub-collide")
+                    .await
+                    .is_err()
+            );
+            let after = User::find(local.id.clone()).await.unwrap();
+            assert!(after.federation_uid.is_none() && after.auth_provider_id.is_none());
+            assert_eq!(fleck_id_count(&local.id).await, 0);
+        }
+    }
 }

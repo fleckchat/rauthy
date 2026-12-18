@@ -2111,6 +2111,20 @@ level_failed_login = 'info'
 # overwritten by: DISABLE_APP_VERSION_CHECK
 #disable_app_version_check = false
 
+[federated_users]
+# Fork extension. When `true`, every newly created federated user
+# (first upstream login with `auto_onboarding`) gets a new v4 UUID as
+# the `fleck_user_id` custom user attribute, written in the same
+# database transaction as the user row. If that write fails, the user
+# is not created and the login fails. Create the `fleck_user_id` user
+# attribute config before enabling this. Existing users, prelinked
+# users and `auto_link` / link-cookie logins are never touched.
+# See `book/src/work/federated_fleck_user_id.md`.
+#
+# default: false
+# overwritten by: FEDERATED_USER_MINT_FLECK_USER_ID
+#mint_fleck_user_id = false
+
 [fedcm]
 ## CAUTION: The FedCM is highly experimental at this point!
 ## Do not attempt to use it in production because it is

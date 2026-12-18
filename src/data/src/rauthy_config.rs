@@ -332,6 +332,7 @@ pub struct Vars {
     pub ephemeral_clients: VarsEphemeralClients,
     pub events: VarsEvents,
     pub fedcm: ConfigVarsFedCM,
+    pub federated_users: VarsFederatedUsers,
     pub geo: ConfigVarsGeo,
     pub hashing: VarsHashing,
     pub http_client: VarsHttpClient,
@@ -601,6 +602,9 @@ impl Default for Vars {
                 experimental_enable: false,
                 session_lifetime: 2_592_000,
                 session_timeout: 259_200,
+            },
+            federated_users: VarsFederatedUsers {
+                mint_fleck_user_id: false,
             },
             geo: ConfigVarsGeo {
                 block_is_whitelist: None,
@@ -1724,6 +1728,7 @@ impl Vars {
         slf.parse_ephemeral_clients(&mut table);
         slf.parse_events(&mut table, &mut secrets);
         slf.parse_fedcm(&mut table);
+        slf.parse_federated_users(&mut table);
         slf.parse_geo(&mut table, &mut secrets);
         slf.parse_hashing(&mut table);
         slf.parse_otp(&mut table);
@@ -3257,6 +3262,21 @@ impl Vars {
         }
 
         check_table_empty(&table, "events");
+    }
+
+    fn parse_federated_users(&mut self, table: &mut toml::Table) {
+        let mut table = t_table(table, "federated_users");
+
+        if let Some(v) = t_bool(
+            &mut table,
+            "federated_users",
+            "mint_fleck_user_id",
+            "FEDERATED_USER_MINT_FLECK_USER_ID",
+        ) {
+            self.federated_users.mint_fleck_user_id = v;
+        }
+
+        check_table_empty(&table, "federated_users");
     }
 
     fn parse_fedcm(&mut self, table: &mut toml::Table) {
@@ -5523,6 +5543,14 @@ pub struct VarsEvents {
     pub disable_app_version_check: bool,
 }
 
+/// Fork extension: `fleck_user_id` minting for new federated users.
+#[derive(Debug)]
+pub struct VarsFederatedUsers {
+    /// Mint a v4 UUID as the `fleck_user_id` custom attribute in the same transaction that
+    /// creates a new federated user. The `fleck_user_id` attribute config must exist.
+    pub mint_fleck_user_id: bool,
+}
+
 #[derive(Debug)]
 pub struct ConfigVarsFedCM {
     pub experimental_enable: bool,
@@ -6295,6 +6323,20 @@ mod tests {
     use super::*;
     use crate::entity::clients::tests::redirect_test_client;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn federated_users_mint_fleck_user_id_defaults_off() -> Result<(), toml::de::Error> {
+        let mut vars = Vars::default();
+        assert!(!vars.federated_users.mint_fleck_user_id);
+
+        // no env override is set in the test process, so the TOML value is used
+        assert!(env::var_os("FEDERATED_USER_MINT_FLECK_USER_ID").is_none());
+        let mut table: toml::Table =
+            toml::from_str("[federated_users]\nmint_fleck_user_id = true\n")?;
+        vars.parse_federated_users(&mut table);
+        assert!(vars.federated_users.mint_fleck_user_id);
+        Ok(())
+    }
 
     #[test]
     fn italian_email_overrides_keep_localized_defaults() -> Result<(), toml::de::Error> {

@@ -133,6 +133,22 @@ async fn prelinked_subject_logs_into_existing_user_but_same_email_other_subject_
         .await?;
     assert_eq!(after["id"], user.user.id);
     assert_eq!(after["federation_uid"], "prelinked-subject");
+    // A prelinked login never takes the federated-create path, so it mints no `fleck_user_id`.
+    let attrs: Value = http
+        .get(format!("{backend}/users/{}/attr", user.user.id))
+        .headers(admin.clone())
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        !attrs["values"]
+            .as_array()
+            .ok_or("attr values missing")?
+            .iter()
+            .any(|v| v["key"] == "fleck_user_id"),
+        "{attrs}"
+    );
     crate::common::delete_user(&admin, &user.user.email).await?;
     http.delete(format!("{backend}/providers/{id}"))
         .headers(admin)

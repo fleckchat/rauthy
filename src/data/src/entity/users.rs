@@ -16,6 +16,7 @@ use crate::entity::sessions::Session;
 use crate::entity::theme::ThemeCssFull;
 use crate::entity::tos::ToS;
 use crate::entity::tos_user_accept::ToSUserAccept;
+use crate::entity::user_attr::UserAttrConfigEntity;
 use crate::entity::users_values::UserValues;
 use crate::entity::webauthn::auth_req::WebauthnServiceReq;
 use crate::entity::webauthn::passkey::PasskeyEntity;
@@ -55,6 +56,27 @@ use std::str::FromStr;
 use std::time::Duration;
 use time::OffsetDateTime;
 use tracing::{debug, error, trace};
+
+const SQL_INSERT_USER: &str = r"
+INSERT INTO users
+(id, email, given_name, family_name, password, roles, groups, enabled, email_verified,
+password_expires, created_at, last_login, language, user_expires, auth_provider_id,
+federation_uid, picture_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)";
+
+/// Never `ON CONFLICT`: an existing value must make the whole creation fail, never be replaced.
+const SQL_INSERT_FLECK_USER_ID: &str =
+    "INSERT INTO user_attr_values (user_id, key, value) VALUES ($1, $2, $3)";
+
+/// The custom user attribute that the `fleck` scope emits as the root `fleck_user_id` claim.
+pub const FLECK_USER_ID_ATTR: &str = "fleck_user_id";
+
+/// Whether [`User::create_federated`] mints a `fleck_user_id` for the new user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FleckUserIdMint {
+    On,
+    Off,
+}
 
 /// A statement of the Postgres transaction of [`User::delete`], each binding the user id as `$1`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,8 +392,159 @@ impl User {
         Ok(slf)
     }
 
+    /// Creates a new federated user. With `federated_users.mint_fleck_user_id`, a new v4 UUID is
+    /// written as the `fleck_user_id` custom attribute in the same DB transaction as the user row.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed: when the attribute cannot be written, no user row is left behind. A missing
+    /// `fleck_user_id` attribute config is reported as an explicit error.
     pub async fn create_federated(new_user: User) -> Result<Self, ErrorResponse> {
-        Self::insert(new_user).await
+        let mint = if RauthyConfig::get().vars.federated_users.mint_fleck_user_id {
+            FleckUserIdMint::On
+        } else {
+            FleckUserIdMint::Off
+        };
+        Self::create_federated_with(new_user, mint).await
+    }
+
+    async fn create_federated_with(
+        new_user: User,
+        mint: FleckUserIdMint,
+    ) -> Result<Self, ErrorResponse> {
+        debug_assert!(new_user.auth_provider_id.is_some() && new_user.federation_uid.is_some());
+
+        match mint {
+            FleckUserIdMint::Off => Self::insert(new_user).await,
+            FleckUserIdMint::On => {
+                let fleck_user_id = uuid::Uuid::new_v4().to_string();
+                Self::insert_with_fleck_user_id(new_user, &fleck_user_id).await
+            }
+        }
+    }
+
+    /// Inserts the user and its `fleck_user_id` attribute value in one transaction. The plain
+    /// `INSERT` never overwrites a value: the `(user_id, key)` primary key rejects a duplicate,
+    /// and the `(auth_provider_id, federation_uid)` unique key lets exactly one of several
+    /// concurrent creations for the same upstream subject commit.
+    async fn insert_with_fleck_user_id(
+        new_user: User,
+        fleck_user_id: &str,
+    ) -> Result<Self, ErrorResponse> {
+        let value = serde_json::to_vec(&serde_json::Value::String(fleck_user_id.to_string()))?;
+        let lang = new_user.language.as_str();
+
+        let res = if is_hiqlite() {
+            DB::hql()
+                .txn([
+                    (
+                        SQL_INSERT_USER,
+                        params!(
+                            &new_user.id,
+                            &new_user.email,
+                            &new_user.given_name,
+                            &new_user.family_name,
+                            &new_user.password,
+                            &new_user.roles,
+                            &new_user.groups,
+                            new_user.enabled,
+                            new_user.email_verified,
+                            new_user.password_expires,
+                            new_user.created_at,
+                            new_user.last_login,
+                            lang,
+                            new_user.user_expires,
+                            &new_user.auth_provider_id,
+                            &new_user.federation_uid,
+                            &new_user.picture_id
+                        ),
+                    ),
+                    (
+                        SQL_INSERT_FLECK_USER_ID,
+                        params!(&new_user.id, FLECK_USER_ID_ATTR, value.clone()),
+                    ),
+                ])
+                .await
+                .map_err(ErrorResponse::from)
+                .and_then(|results| {
+                    for res in results {
+                        res?;
+                    }
+                    Ok(())
+                })
+        } else {
+            Self::pg_insert_with_fleck_user_id(&new_user, lang, &value).await
+        };
+
+        if let Err(err) = res {
+            if UserAttrConfigEntity::find(FLECK_USER_ID_ATTR.to_string())
+                .await
+                .is_err()
+            {
+                error!(
+                    "Cannot mint `{FLECK_USER_ID_ATTR}`: the custom user attribute config \
+                    does not exist. Create it before enabling `federated_users.mint_fleck_user_id`."
+                );
+                return Err(ErrorResponse::new(
+                    ErrorResponseType::Internal,
+                    "The `fleck_user_id` user attribute config is missing",
+                ));
+            }
+            if err.message.contains("UNIQUE") || err.message.contains("exists already") {
+                return Err(ErrorResponse::new(
+                    ErrorResponseType::NotAccepted,
+                    "UNIQUE constraint on: 'email'",
+                ));
+            }
+            return Err(err);
+        }
+
+        Self::count_inc().await?;
+
+        Ok(new_user)
+    }
+
+    async fn pg_insert_with_fleck_user_id(
+        new_user: &User,
+        lang: &str,
+        value: &[u8],
+    ) -> Result<(), ErrorResponse> {
+        let mut cl = DB::pg().await?;
+        let txn = cl.transaction().await?;
+
+        DB::pg_txn_append(
+            &txn,
+            SQL_INSERT_USER,
+            &[
+                &new_user.id,
+                &new_user.email,
+                &new_user.given_name,
+                &new_user.family_name,
+                &new_user.password,
+                &new_user.roles,
+                &new_user.groups,
+                &new_user.enabled,
+                &new_user.email_verified,
+                &new_user.password_expires,
+                &new_user.created_at,
+                &new_user.last_login,
+                &lang,
+                &new_user.user_expires,
+                &new_user.auth_provider_id,
+                &new_user.federation_uid,
+                &new_user.picture_id,
+            ],
+        )
+        .await?;
+        DB::pg_txn_append(
+            &txn,
+            SQL_INSERT_FLECK_USER_ID,
+            &[&new_user.id, &FLECK_USER_ID_ATTR, &value],
+        )
+        .await?;
+        txn.commit().await?;
+
+        Ok(())
     }
 
     pub async fn create_from_new(mut new_user_req: NewUserRequest) -> Result<User, ErrorResponse> {
@@ -933,12 +1106,7 @@ OFFSET $2";
 
     pub async fn insert(new_user: User) -> Result<Self, ErrorResponse> {
         let lang = new_user.language.as_str();
-        let sql = r"
-INSERT INTO users
-(id, email, given_name, family_name, password, roles, groups, enabled, email_verified,
-password_expires, created_at, last_login, language, user_expires, auth_provider_id,
-federation_uid, picture_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)";
+        let sql = SQL_INSERT_USER;
 
         if is_hiqlite() {
             DB::hql()
@@ -3294,5 +3462,224 @@ INSERT INTO users (id, email, created_at) VALUES
             reached.extend(rows.into_iter().map(|(_, id)| id));
         }
         assert_eq!(reached, ["a", "b", "c", "d"]);
+    }
+
+    mod fleck_user_id_mint {
+        use super::super::*;
+        use crate::database::init_test_hiqlite;
+        use rauthy_api_types::users::UserAttrConfigRequest;
+
+        /// Serializes the tests, which share the `fleck_user_id` attribute config on one node.
+        static MINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        /// A provider row for the `users.auth_provider_id` foreign key, unique per test.
+        async fn provider() -> String {
+            let id = new_store_id();
+            DB::hql()
+                .execute(
+                    r"
+INSERT INTO auth_providers (id, enabled, name, typ, issuer, authorization_endpoint,
+token_endpoint, userinfo_endpoint, client_id, scope, use_pkce)
+VALUES ($1, 1, $1, 'custom', $1, 'a', 't', 'u', 'c', 'openid', 1)",
+                    params!(id.clone()),
+                )
+                .await
+                .unwrap();
+            id
+        }
+
+        async fn ensure_attr_config(exists: bool) {
+            let found = UserAttrConfigEntity::find(FLECK_USER_ID_ATTR.to_string())
+                .await
+                .is_ok();
+            if exists && !found {
+                UserAttrConfigEntity::create(UserAttrConfigRequest {
+                    name: FLECK_USER_ID_ATTR.to_string(),
+                    desc: None,
+                    default_value: None,
+                    typ: None,
+                    user_editable: Some(false),
+                })
+                .await
+                .unwrap();
+            } else if !exists && found {
+                UserAttrConfigEntity::delete(FLECK_USER_ID_ATTR.to_string())
+                    .await
+                    .unwrap();
+            }
+        }
+
+        fn federated(provider_id: &str, sub: &str) -> User {
+            let id = new_store_id();
+            User {
+                email: format!("{}@fed.invalid", id.to_lowercase()),
+                id,
+                given_name: "Fed".to_string(),
+                auth_provider_id: Some(provider_id.to_string()),
+                federation_uid: Some(sub.to_string()),
+                ..Default::default()
+            }
+        }
+
+        async fn users_for(provider_id: &str, sub: &str) -> Vec<String> {
+            DB::hql()
+                .query_raw(
+                    "SELECT id FROM users WHERE auth_provider_id = $1 AND federation_uid = $2",
+                    params!(provider_id, sub),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|mut row| row.get::<String>("id"))
+                .collect()
+        }
+
+        async fn fleck_ids(user_id: &str) -> Vec<String> {
+            DB::hql()
+                .query_raw(
+                    "SELECT value FROM user_attr_values WHERE user_id = $1 AND key = $2",
+                    params!(user_id, FLECK_USER_ID_ATTR),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|mut row| {
+                    let bytes: Vec<u8> = row.get("value");
+                    serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .unwrap()
+                        .as_str()
+                        .expect("a JSON string value")
+                        .to_string()
+                })
+                .collect()
+        }
+
+        /// A new upstream subject mints exactly one v4 UUID `fleck_user_id`.
+        #[tokio::test]
+        async fn new_subject_mints_exactly_one_id() {
+            let _lock = MINT_LOCK.lock().await;
+            init_test_hiqlite();
+            ensure_attr_config(true).await;
+            let provider_id = provider().await;
+
+            let user = User::create_federated_with(
+                federated(&provider_id, "sub-new"),
+                FleckUserIdMint::On,
+            )
+            .await
+            .unwrap();
+
+            let ids = fleck_ids(&user.id).await;
+            assert_eq!(ids.len(), 1, "{ids:?}");
+            let uuid = uuid::Uuid::parse_str(&ids[0]).unwrap();
+            assert_eq!(uuid.get_version_num(), 4);
+            assert_eq!(users_for(&provider_id, "sub-new").await, [user.id]);
+        }
+
+        /// Concurrent first logins with the same new subject produce one user and one id.
+        #[tokio::test]
+        async fn concurrent_logins_same_subject_create_one_user_one_id() {
+            let _lock = MINT_LOCK.lock().await;
+            init_test_hiqlite();
+            ensure_attr_config(true).await;
+            let provider_id = provider().await;
+
+            let mut tasks = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let user = federated(&provider_id, "sub-race");
+                tasks.push(tokio::spawn(User::create_federated_with(
+                    user,
+                    FleckUserIdMint::On,
+                )));
+            }
+            let mut created = Vec::new();
+            for task in tasks {
+                if let Ok(user) = task.await.unwrap() {
+                    created.push(user.id);
+                }
+            }
+
+            assert_eq!(created.len(), 1, "{created:?}");
+            assert_eq!(users_for(&provider_id, "sub-race").await, created);
+            assert_eq!(fleck_ids(&created[0]).await.len(), 1);
+            let orphans: Vec<String> = DB::hql()
+                .query_raw(
+                    "SELECT user_id FROM user_attr_values v WHERE key = $1 \
+                    AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = v.user_id)",
+                    params!(FLECK_USER_ID_ATTR),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|mut row| row.get::<String>("user_id"))
+                .collect();
+            assert!(orphans.is_empty(), "{orphans:?}");
+        }
+
+        /// A failing attribute write, here the missing attribute config, leaves no user behind
+        /// and returns an explicit error, so the login never reaches the authorization code.
+        #[tokio::test]
+        async fn attr_write_failure_leaves_no_user() {
+            let _lock = MINT_LOCK.lock().await;
+            init_test_hiqlite();
+            ensure_attr_config(false).await;
+            let provider_id = provider().await;
+
+            let err = User::create_federated_with(
+                federated(&provider_id, "sub-fail"),
+                FleckUserIdMint::On,
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(err.error, ErrorResponseType::Internal);
+            assert!(err.message.contains("fleck_user_id"), "{}", err.message);
+            assert!(users_for(&provider_id, "sub-fail").await.is_empty());
+        }
+
+        /// An existing value is never overwritten: a duplicate `(user_id, key)` fails the whole
+        /// creation and keeps the stored value.
+        #[tokio::test]
+        async fn existing_value_is_never_overwritten() {
+            let _lock = MINT_LOCK.lock().await;
+            init_test_hiqlite();
+            ensure_attr_config(true).await;
+            let provider_id = provider().await;
+            let first = User::create_federated_with(
+                federated(&provider_id, "sub-keep"),
+                FleckUserIdMint::On,
+            )
+            .await
+            .unwrap();
+            let before = fleck_ids(&first.id).await;
+
+            let res = User::insert_with_fleck_user_id(
+                first.clone(),
+                "00000000-0000-4000-8000-000000000000",
+            )
+            .await;
+
+            assert!(res.is_err());
+            assert_eq!(fleck_ids(&first.id).await, before);
+        }
+
+        /// With the flag off, the creation is the upstream insert and writes no attribute.
+        #[tokio::test]
+        async fn flag_off_matches_upstream() {
+            let _lock = MINT_LOCK.lock().await;
+            init_test_hiqlite();
+            ensure_attr_config(true).await;
+            let provider_id = provider().await;
+
+            let user = User::create_federated_with(
+                federated(&provider_id, "sub-off"),
+                FleckUserIdMint::Off,
+            )
+            .await
+            .unwrap();
+
+            assert!(fleck_ids(&user.id).await.is_empty());
+            assert_eq!(users_for(&provider_id, "sub-off").await, [user.id]);
+        }
     }
 }
